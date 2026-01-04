@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     
     # Logging
     log_level: str = "INFO"
+
+    # Tester Dependency Management
+    tester_auto_install: bool = True
+    tester_allowed_deps: List[str] = ["numpy", "pandas", "scipy", "sounddevice"]
+    tester_blocked_deps: List[str] = []
+    tester_pip_timeout: int = 120
+    tester_pip_retries: int = 1
     
     class Config:
         env_file = ".env"

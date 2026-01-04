@@ -31,3 +31,6 @@ Thumbs.db
 *.log
 *.err
 rustup-init.exe
+backend/.cache/
+# Python venv
+backend/.venv/

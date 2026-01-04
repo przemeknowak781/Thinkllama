@@ -11,7 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from config import settings
 from models import (
     TaskRequest, TaskResponse, TaskState, TaskStatus,
-    WebSocketMessage, ModelInfo
+    WebSocketMessage, ModelInfo, DependencyUpdateRequest, DependencyStatus
 )
 from reasoning_engine import ReasoningEngine
 from ollama_client import ollama_client
@@ -199,6 +199,53 @@ async def list_models():
     except Exception as e:
         logger.error(f"Failed to list models: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/deps", response_model=DependencyStatus)
+async def get_dependency_status():
+    """Get current dependency policy."""
+    status = reasoning_engine.dependency_status()
+    return DependencyStatus(**status)
+
+
+@app.post("/api/deps/allow", response_model=DependencyStatus)
+async def allow_dependencies(request: DependencyUpdateRequest):
+    """Allow (and optionally install) dependencies at runtime."""
+    if not request.deps and request.auto_install is None:
+        raise HTTPException(status_code=400, detail="No dependencies provided")
+    status = reasoning_engine.update_dependency_policy(
+        allow=request.deps,
+        auto_install=request.auto_install,
+    )
+    install_report = None
+    if request.install and request.deps:
+        install_report = reasoning_engine.install_dependencies(request.deps)
+    return DependencyStatus(**status, install_report=install_report)
+
+
+@app.post("/api/deps/block", response_model=DependencyStatus)
+async def block_dependencies(request: DependencyUpdateRequest):
+    """Block dependencies at runtime."""
+    if not request.deps and request.auto_install is None:
+        raise HTTPException(status_code=400, detail="No dependencies provided")
+    status = reasoning_engine.update_dependency_policy(
+        block=request.deps,
+        auto_install=request.auto_install,
+    )
+    return DependencyStatus(**status)
+
+
+@app.post("/api/deps/install", response_model=DependencyStatus)
+async def install_dependencies(request: DependencyUpdateRequest):
+    """Install dependencies into the tester environment."""
+    if not request.deps:
+        raise HTTPException(status_code=400, detail="No dependencies provided")
+    status = reasoning_engine.update_dependency_policy(
+        allow=request.deps,
+        auto_install=request.auto_install,
+    )
+    install_report = reasoning_engine.install_dependencies(request.deps)
+    return DependencyStatus(**status, install_report=install_report)
 
 
 @app.post("/api/task", response_model=TaskResponse)

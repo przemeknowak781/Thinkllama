@@ -64,6 +64,7 @@ ZWROC WYLACZNIE SUROWY JSON, BEZ MARKDOWN, BEZ OPISOW PRZED/PO.
 RULES:
 - If code references undefined symbols (missing helpers), set passed=false and add an issue.
 - If code does not match task requirements (wrong output shape), set passed=false.
+- Do NOT suggest adding third-party dependencies unless the user explicitly requested them.
 
 SCORING:
 - 0.0-0.3: Powazne bledy, wymaga calkowitego przepisania

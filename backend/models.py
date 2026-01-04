@@ -80,6 +80,7 @@ class CodeTestResult(BaseModel):
     note: Optional[str] = None
     test_code: Optional[str] = None
     result: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class FeedbackLoop(BaseModel):
@@ -116,6 +117,23 @@ class TaskRequest(BaseModel):
     max_iterations: Optional[int] = None
     temperature: Optional[float] = None
     additional_context: Optional[str] = None
+
+
+class DependencyUpdateRequest(BaseModel):
+    """Request to update dependency policy or install packages."""
+    deps: List[str] = Field(default_factory=list)
+    install: bool = False
+    auto_install: Optional[bool] = None
+
+
+class DependencyStatus(BaseModel):
+    """Resolved dependency policy and optional install report."""
+    auto_install: bool
+    allowed: List[str]
+    blocked: List[str]
+    runtime_allowed: List[str]
+    runtime_blocked: List[str]
+    install_report: Optional[Dict[str, Any]] = None
 
 
 class TaskState(BaseModel):

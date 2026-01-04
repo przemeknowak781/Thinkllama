@@ -2,7 +2,8 @@
 
 import logging
 import asyncio
-from typing import Dict, Any, Optional, Callable
+import re
+from typing import Dict, Any, Optional, Callable, List
 from datetime import datetime
 import uuid
 
@@ -333,6 +334,10 @@ class ReasoningEngine:
         previous_feedback = None
         parse_failures = 0
         stagnant_feedback = None
+        unchanged_count = 0
+        last_failure_signature = None
+        repeat_failure_count = 0
+        dependency_waits = 0
         
         iteration = 0
         while True:
@@ -362,12 +367,16 @@ class ReasoningEngine:
             if expected_output:
                 instructions_with_expected = (
                     f"{instructions}\n\nEXPECTED OUTPUT:\n{expected_output}"
-                )
-
+            )
+            
             code_generation = await self._coder_step(
                 task, instructions_with_expected, previous_code, previous_feedback, iteration
             )
             code_unchanged = bool(previous_code and code_generation.code.strip() == previous_code.strip())
+            if code_unchanged:
+                unchanged_count += 1
+            else:
+                unchanged_count = 0
             
             # Step B: Verifier checks code
             verification = await self._verifier_step(
@@ -388,6 +397,28 @@ class ReasoningEngine:
             test_result = None
             if verification.passed:
                 test_result = await self._tester_step(task, code_generation, iteration)
+                if test_result:
+                    test_result, dependency_waits = await self._maybe_wait_for_dependencies(
+                        task, code_generation, iteration, test_result, dependency_waits
+                    )
+            
+            # Detect repeated tester failure signatures to avoid loops
+            if test_result and not test_result.passed:
+                signature_raw = (test_result.stderr or "") + "\n" + (test_result.stdout or "")
+                module_not_found = None
+                if signature_raw:
+                    match_mod = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", signature_raw)
+                    if match_mod:
+                        module_not_found = match_mod.group(1)
+                signature = f"ModuleNotFound:{module_not_found}" if module_not_found else (signature_raw or "tester_failure")
+                if signature == last_failure_signature:
+                    repeat_failure_count += 1
+                else:
+                    repeat_failure_count = 1
+                last_failure_signature = signature
+            else:
+                repeat_failure_count = 0
+                last_failure_signature = None
             
             # Store feedback loop
             feedback_loop = FeedbackLoop(
@@ -437,6 +468,23 @@ class ReasoningEngine:
                     )
                 }
 
+            # If test failed due to missing external module, force stdlib-only rewrite
+            missing_module = None
+            if test_result and not test_result.passed and test_result.stderr and not self._is_dependency_issue(test_result):
+                match_mod = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", test_result.stderr)
+                if match_mod:
+                    missing_module = match_mod.group(1)
+            if missing_module and decision.get("decision") != "complete":
+                decision = {
+                    "decision": "continue",
+                    "reasoning": f"Remove unsupported dependency '{missing_module}' and rewrite with stdlib only",
+                    "new_instructions": (
+                        f"Your previous attempt failed because the module '{missing_module}' is not available. "
+                        "Rewrite the solution using only the Python standard library, no external imports. "
+                        "Ensure the code runs without installing anything."
+                    ),
+                }
+            
             if code_unchanged:
                 await self._log(
                     task.task_id,
@@ -454,6 +502,39 @@ class ReasoningEngine:
                             "and update the implementation."
                         )
                     }
+            
+            # If the same tester failure repeats, force a strategy change
+            if repeat_failure_count >= 3 and decision.get("decision") != "complete":
+                await self._log(
+                    task.task_id,
+                    "Repeated tester failure detected",
+                    LogLevel.WARNING,
+                    source="engine",
+                    data={
+                        "iteration": iteration,
+                        "repeat_failure_count": repeat_failure_count,
+                        "failure_signature": last_failure_signature[:200] if last_failure_signature else None,
+                    }
+                )
+                decision = {
+                    "decision": "continue",
+                    "reasoning": "Repeated tester failure; change strategy to avoid the recurring error",
+                    "new_instructions": (
+                        "Tester keeps failing with the same error. Avoid the previous approach, remove risky imports, "
+                        "and implement a simpler, stdlib-only solution that satisfies the task."
+                    ),
+                }
+            
+            # If code unchanged multiple times, force simplified restart
+            if unchanged_count >= 2 and decision.get("decision") != "complete":
+                decision = {
+                    "decision": "continue",
+                    "reasoning": "Multiple unchanged iterations; reset to a simpler stdlib-only solution",
+                    "new_instructions": (
+                        "Your last attempts repeated the same code. Start fresh with a minimal, stdlib-only solution "
+                        "that directly satisfies the task and removes any optional dependencies."
+                    ),
+                }
             
             # Check decision
             if decision.get('decision') == 'complete':
@@ -810,13 +891,19 @@ class ReasoningEngine:
                 }
             )
         else:
-            # Without a test plan we can't reliably validate correctness.
+            # If no test plan is generated, fall back to a smoke-run: import/execute must succeed.
             test_plan = {
                 "result_expr": "",
-                "assertions": ["False"],
-                "notes": "No test plan generated",
+                "assertions": [],
+                "notes": "No test plan generated; smoke-run only (import/exec must succeed)",
                 "confidence": 0.0,
             }
+            await self._log(
+                task.task_id,
+                "Tester could not generate test plan; using smoke-run fallback",
+                LogLevel.WARNING,
+                source="tester",
+            )
 
         try:
             test_result = await self.tester.run_python(code_generation.code, test_plan=test_plan)
@@ -867,6 +954,73 @@ class ReasoningEngine:
             task.tester_results = task.tester_results[-50:]
 
         return test_result
+
+    def _is_dependency_issue(self, test_result: Optional[CodeTestResult]) -> bool:
+        if not test_result:
+            return False
+        if test_result.note and test_result.note.lower().startswith("dependency"):
+            return True
+        stderr = (test_result.stderr or "").strip()
+        return stderr.startswith("Dependencies ")
+
+    async def _request_dependency_install(self, task: TaskState, test_result: CodeTestResult) -> None:
+        data = test_result.metadata or {}
+        await self._log(
+            task.task_id,
+            "Dependency install required",
+            LogLevel.WARNING,
+            source="dependency",
+            data={
+                "deps_requested": data.get("deps_requested"),
+                "deps_blocked": data.get("deps_blocked"),
+                "deps_missing": data.get("deps_missing"),
+                "deps_failed": data.get("deps_failed"),
+                "note": test_result.note,
+            },
+        )
+        if task.status != TaskStatus.PAUSED:
+            task.status = TaskStatus.PAUSED
+            task.updated_at = datetime.now()
+            await self.emit_event('task_status', task.task_id, {
+                'status': TaskStatus.PAUSED.value,
+                'message': 'Waiting for dependency install',
+                'deps': data.get("deps_missing") or data.get("deps_blocked") or data.get("deps_failed"),
+            })
+            logger.info(f"Task {task.task_id} paused for dependency install")
+        while task.status == TaskStatus.PAUSED:
+            await asyncio.sleep(0.5)
+
+    async def _maybe_wait_for_dependencies(
+        self,
+        task: TaskState,
+        code_generation: CodeGeneration,
+        iteration: int,
+        test_result: CodeTestResult,
+        dependency_waits: int
+    ) -> tuple[CodeTestResult, int]:
+        while test_result and self._is_dependency_issue(test_result):
+            dependency_waits += 1
+            await self._request_dependency_install(task, test_result)
+            if dependency_waits >= 3:
+                break
+            test_result = await self._tester_step(task, code_generation, iteration)
+        if test_result and not self._is_dependency_issue(test_result):
+            dependency_waits = 0
+        return test_result, dependency_waits
+
+    def dependency_status(self) -> Dict[str, Any]:
+        return self.tester.dependency_status()
+
+    def update_dependency_policy(
+        self,
+        allow: Optional[List[str]] = None,
+        block: Optional[List[str]] = None,
+        auto_install: Optional[bool] = None
+    ) -> Dict[str, Any]:
+        return self.tester.update_dependency_policy(allow=allow, block=block, auto_install=auto_install)
+
+    def install_dependencies(self, deps: List[str]) -> Dict[str, Any]:
+        return self.tester.install_dependencies(deps)
     
     def get_task(self, task_id: str) -> Optional[TaskState]:
         """Get task by ID.

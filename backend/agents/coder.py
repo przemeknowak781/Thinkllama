@@ -46,6 +46,7 @@ GUIDELINES:
 - Add inline comments for complex logic
 - Handle errors gracefully
 - Follow PEP 8 for Python (or equivalent for other languages)
+- Do NOT introduce third-party dependencies unless explicitly requested by the user
 - Include example usage when appropriate
 - Provide complete, runnable code with all required helper functions included
 - If you define functions, include a __main__ guard that runs a minimal demo and prints output
@@ -103,6 +104,7 @@ Think step-by-step and reason about edge cases before implementing.
             "\nIMPORTANT:\n"
             "- Return complete runnable code with all helpers included.\n"
             "- Do not reference undefined functions or variables.\n"
+            "- Do not add third-party dependencies unless the user explicitly requested them (stdlib-only by default; DO NOT use numpy, pandas, etc.).\n"
             "- Include a minimal __main__ demo that prints output.\n"
         )
         
