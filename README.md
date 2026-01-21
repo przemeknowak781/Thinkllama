@@ -1,4 +1,4 @@
-# Multi-Agent Reasoning System 🧠
+# Multi-Agent Reasoning System 
 
 Rozumujący system multi-agentowy bazujący na lokalnych modelach **Ollama**.
 
